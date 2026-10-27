@@ -213,8 +213,12 @@ def analizza(doi: str) -> dict:
         versioni = payload.get("data", [])
         if not isinstance(versioni, list):
             versioni = []
+        # Bozze e versioni ritirate (DEACCESSIONED) escluse, come in
+        # scarica_dataverse.py (versioni ritirate: decisione del 27/10/2026).
+        esclusi  = ("DRAFT", "DEACCESSIONED")
         bozze    = [v for v in versioni if v.get("versionState") == "DRAFT"]
-        numerate = sorted((v for v in versioni if v.get("versionState") != "DRAFT"),
+        ritirate = [v for v in versioni if v.get("versionState") == "DEACCESSIONED"]
+        numerate = sorted((v for v in versioni if v.get("versionState") not in esclusi),
                           key=lambda v: (v.get("versionNumber") or 0,
                                          v.get("versionMinorNumber") or 0))
         prime_major = {}
@@ -250,9 +254,10 @@ def analizza(doi: str) -> dict:
             "doi": doi, "stato": stato,
             "versionState": ultima.get("versionState"),
             "criterio_volume": CRITERIO_VOLUME,
-            "n_versioni": len(numerate),   # versioni pubblicate (bozze escluse)
+            "n_versioni": len(numerate),   # versioni pubblicate (bozze e ritirate escluse)
             "n_major": len(prime_major),   # versioni con download dei file
             "n_bozze": len(bozze),
+            "n_deaccessioned": len(ritirate),
             "n_file_ultima": n_file_ult,
             "n_file": n_file_tot,          # file da scaricare (prime delle major)
             "n_ingeriti": n_ing, "n_ristretti": n_restr,
@@ -340,6 +345,8 @@ def main() -> int:
                      f" file={res['n_file']} ingeriti={res['n_ingeriti']}")
             if res.get("n_bozze"):
                 nota += " BOZZA"
+            if res.get("n_deaccessioned"):
+                nota += f" RITIRATE={res['n_deaccessioned']}"
             if res.get("n_ristretti"):
                 nota += f" RISTRETTI={res['n_ristretti']}"
             nota += f"  ~{_fmt_gb(res['size_acquisizione'])}"

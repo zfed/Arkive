@@ -1283,19 +1283,24 @@ def process_doi(doi: str, output_root: Path) -> dict:
     # Con la API key l'endpoint /versions restituisce anche l'eventuale bozza
     # (versionState DRAFT, senza numero di versione): non e' una versione
     # pubblicata e non va conservata. Senza questo filtro finirebbe in v0.0.
+    #
+    # Versioni ritirate (DEACCESSIONED): escluse da download e ingest, come
+    # le bozze (decisione con il team Dataverse, 27/10/2026). Il filtro sta
+    # prima dell'ordinamento e del calcolo delle major: se e' ritirata la
+    # prima versione di una major, i file vengono scaricati nella prima
+    # versione non ritirata della stessa major.
+    esclusi  = ("DRAFT", "DEACCESSIONED")
     bozze    = [v for v in versions if v.get("versionState") == "DRAFT"]
-    versions = [v for v in versions if v.get("versionState") != "DRAFT"]
-    result["bozze_escluse"] = len(bozze)
+    ritirate = [v for v in versions if v.get("versionState") == "DEACCESSIONED"]
+    versions = [v for v in versions if v.get("versionState") not in esclusi]
+    result["bozze_escluse"]    = len(bozze)
+    result["ritirate_escluse"] = len(ritirate)
     if bozze:
         print(f"  [INFO] Bozza (DRAFT) presente: esclusa dal download.")
-
-    # Versioni ritirate: trattamento ancora da decidere (spec. punto 5).
-    # Per ora sono elaborate come le altre, ma segnalate a log.
-    for v in versions:
-        if v.get("versionState") == "DEACCESSIONED":
-            print(f"  [AVVISO] Versione "
-                  f"{version_tag(v.get('versionNumber', 0), v.get('versionMinorNumber', 0))}"
-                  f" DEACCESSIONED: elaborata come le altre (trattamento da decidere).")
+    for v in ritirate:
+        print(f"  [INFO] Versione "
+              f"{version_tag(v.get('versionNumber', 0), v.get('versionMinorNumber', 0))}"
+              f" DEACCESSIONED: esclusa dal download.")
 
     if not versions:
         print(f"  [INFO] Nessuna versione pubblica trovata.")
