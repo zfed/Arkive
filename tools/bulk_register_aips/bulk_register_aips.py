@@ -488,6 +488,37 @@ def find_orphan_aips(scan_dir, use_mets_fallback=True):
     return orphans, conflicts, local, registered
 
 
+def filter_by_uuid(wanted, orphans, conflicts, local, registered):
+    """Restringe orfani e conflitti agli UUID passati con --uuid.
+
+    Per ogni UUID richiesto stampa dove si trova (orfano, conflitto, gia'
+    registrato, assente da --scan-dir); gli orfani esclusi dal filtro
+    vengono elencati, cosi' si vede cosa resterebbe da registrare.
+    """
+    wanted = {u.strip().lower() for u in wanted if u.strip()}
+    print(f"Filtro --uuid attivo: {len(wanted)} UUID richiesti")
+    for u in sorted(wanted):
+        if u in orphans:
+            stato = "orfano, da registrare"
+        elif u in conflicts:
+            stato = "CONFLITTO tra nome file e METS, non verra' registrato"
+        elif u in registered:
+            stato = "gia' registrato nella Storage Service, nulla da fare"
+        else:
+            stato = "NON trovato in --scan-dir"
+        print(f"  - {u}: {stato}")
+
+    esclusi = sorted(set(orphans) - wanted)
+    if esclusi:
+        print(f"Orfani presenti in --scan-dir ma esclusi dal filtro: {len(esclusi)}")
+        for u in esclusi:
+            print(f"  - {u}: {orphans[u]['rel_path']}")
+
+    orphans = {u: i for u, i in orphans.items() if u in wanted}
+    conflicts = {u: i for u, i in conflicts.items() if u in wanted}
+    return orphans, conflicts
+
+
 # ---------------------------------------------------------------------------
 # 4. Registrazione via POST /api/v2/file/
 # ---------------------------------------------------------------------------
@@ -587,6 +618,11 @@ def main():
                               "gli AIP con nomi non standard)")
     parser.add_argument("--report", default="bulk_register_report.json",
                          help="File dove salvare il report JSON dell'esecuzione")
+    parser.add_argument("--uuid", action="append", default=[], metavar="UUID",
+                         help="Registra solo l'AIP con questo UUID (ripetibile). "
+                              "La scansione resta su tutta --scan-dir, che deve "
+                              "essere la radice della location, ma gli altri "
+                              "orfani trovati vengono solo elencati, non registrati.")
     args = parser.parse_args()
 
     if not args.target_location_uuid:
@@ -608,11 +644,14 @@ def main():
         args.scan_dir, use_mets_fallback=not args.no_mets_fallback
     )
 
+    if args.uuid:
+        orphans, conflicts = filter_by_uuid(args.uuid, orphans, conflicts, local, registered)
+
     n_from_mets = sum(1 for info in local.values() if info["uuid_source"] == "mets")
     print(f"AIP trovati fisicamente: {len(local)} "
           f"(di cui {n_from_mets} identificati aprendo il METS, non dal filename)")
     print(f"AIP già registrati nella Storage Service: {len(registered)}")
-    print(f"AIP orfani da registrare: {len(orphans)}")
+    print(f"AIP orfani da registrare{' (dopo il filtro --uuid)' if args.uuid else ''}: {len(orphans)}")
 
     if conflicts:
         print(f"\n[ATTENZIONE] {len(conflicts)} AIP hanno un'incoerenza tra "

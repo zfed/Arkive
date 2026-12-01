@@ -59,6 +59,7 @@ eventuali conflitti da rivedere a mano.
 | `--dry-run`                  | Simula senza eseguire alcuna POST                                            |
 | `--no-mets-fallback`         | Disabilita apertura archivi per fallback identificazione e cross-check UUID |
 | `--report`                   | Percorso del file di report JSON (default `bulk_register_report.json`)      |
+| `--uuid`                     | Registra solo l'AIP indicato (ripetibile); gli altri orfani sono solo elencati |
 
 ## ⚠️ Prima di un run massivo
 
