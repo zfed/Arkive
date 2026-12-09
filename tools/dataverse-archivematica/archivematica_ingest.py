@@ -14,7 +14,8 @@ Il nome del pacchetto è nel formato:
     AIP-<YYYYMMDD>-<DOI>
 
 dove <YYYYMMDD> è la data di avvio del transfer e <DOI> è il nome
-sanitizzato della cartella del dataset.
+della cartella del dataset senza underscore né punti (es. la cartella
+doi_10.13130_RD_UNIMI_ABC diventa doi1013130RDUNIMIABC).
 
 Flusso per ogni pacchetto DOI:
   1. Recupero del path assoluto della Transfer Source dallo Storage Service
@@ -38,7 +39,7 @@ Struttura attesa nella Transfer Source Location:
 File di stato  stato_archivematica.json:
   {
     "<doi_sanitizzato>": {
-      "transfer_name":  "AIP-20240115-doi_10.13130_RD_UNIMI_ABC",
+      "transfer_name":  "AIP-20240115-doi1013130RDUNIMIABC",
       "transfer_uuid":  "...",
       "sip_uuid":       "...",
       "aip_uuid":       "...",
@@ -70,6 +71,7 @@ import base64
 import logging
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -663,7 +665,7 @@ def find_transfer_uuid_by_name(am_url: str, am_user: str, am_key: str,
                 continue
             for t in r.json().get("results", []):
                 directory = t.get("directory", "")
-                if transfer_name in directory:
+                if is_transfer_dir(directory, transfer_name):
                     found = uuid_pattern.findall(directory)
                     if found:
                         return found[-1]
@@ -753,7 +755,7 @@ def approve_transfer(
     Approva automaticamente un transfer in attesa tramite l'API Archivematica.
 
     Archivematica aggiunge un UUID al nome nella watched directory
-    (es. AIP-20260619-doi_...-<uuid>/), quindi recupera prima i transfer
+    (es. AIP-20260619-doi1013130RDUNIMI...-<uuid>/), quindi recupera prima i transfer
     in attesa tramite /api/transfer/unapproved/ e trova quello corrispondente
     al nome del pacchetto, poi lo approva con /api/transfer/approve/.
     """
@@ -790,8 +792,8 @@ def approve_transfer(
         match = None
         for t in unapproved:
             directory = t.get("directory", "")
-            # Il nome nella watched dir contiene il nostro transfer_name
-            if transfer_name in directory:
+            # La cartella nella watched dir è "<transfer_name>-<uuid>"
+            if is_transfer_dir(directory, transfer_name):
                 match = t
                 break
 
@@ -937,11 +939,25 @@ def make_transfer_name(doi_folder: str) -> str:
     Genera il nome del pacchetto nel formato:
       AIP-<YYYYMMDD>-<DOI>
 
-    doi_folder è già sanitizzato per il filesystem (es. doi_10.13130_RD_UNIMI_ABC),
-    quindi viene usato direttamente come componente <DOI>.
+    <DOI> è il nome della cartella del dataset (es. doi_10.13130_RD_UNIMI_ABC)
+    privato di tutto ciò che non è lettera o cifra: doi1013130RDUNIMIABC.
+    È la convenzione degli AIP Dataverse già presenti in produzione
+    (es. AIP-20260420-doi1013130RDUNIMI3A0ZIK-<uuid>.7z).
     """
     date_str = datetime.now().strftime("%Y%m%d")
-    return f"AIP-{date_str}-{doi_folder}"
+    doi_compatto = re.sub(r"[^A-Za-z0-9]", "", doi_folder)
+    return f"AIP-{date_str}-{doi_compatto}"
+
+
+def is_transfer_dir(directory: str, transfer_name: str) -> bool:
+    """
+    True se la cartella di un transfer in attesa (formato "<nome>-<uuid>")
+    appartiene al transfer con questo nome. Confronto esatto sul prefisso
+    "<nome>-", non sulla semplice sottostringa: con i nomi compatti un nome
+    potrebbe essere contenuto in un altro più lungo.
+    """
+    d = directory.rstrip("/")
+    return d == transfer_name or d.startswith(transfer_name + "-")
 
 
 def process_doi_package(
