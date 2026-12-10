@@ -5,73 +5,53 @@ riepilogo_validazioni.py — esiti della validazione dei formati negli AIP
 
 Scopo
   Per gli AIP prodotti dall'ingest (file di stato di archivematica_ingest.py)
-  legge il METS dallo Storage Service e riassume gli eventi PREMIS di tipo
-  "validation" registrati dal microservizio "Validate formats" (JHOVE e
-  altri strumenti dell'FPR): quanti file hanno esito pass, fail o altro, e per
-  quali formati. Un "fail" non blocca l'ingest e non indica un file corrotto:
-  dice che il file non è conforme alla specifica del suo formato (caso tipico:
-  JPEG di smartphone, JHOVE JPEG-HUL-7). Il file viene conservato com'è.
+  riassume gli eventi PREMIS di tipo "validation" registrati dal microservizio
+  "Validate formats" (JHOVE e altri strumenti dell'FPR): quanti file hanno
+  esito pass, fail o altro, e per quali formati. Un "fail" non blocca l'ingest
+  e non indica un file corrotto: dice che il file non è conforme alla
+  specifica del suo formato (caso tipico: JPEG di smartphone, JHOVE
+  JPEG-HUL-7). Il file viene conservato com'è.
 
-  Sola lettura: interroga lo Storage Service, non modifica nulla.
+Da dove legge
+  Dal database di Archivematica sulla macchina dell'ingest (MCP, tabelle
+  Events e Files), con "sudo mysql": gli stessi eventi che finiscono nel METS,
+  letti senza estrarre il METS dagli AIP. La prima versione dello script
+  estraeva il METS tramite lo Storage Service: sugli AIP di più GB ogni
+  estrazione rilegge l'intero archivio dal bucket (lsar in attesa di I/O per
+  minuti), quindi quella strada è stata abbandonata (10/12/2026).
 
-Uso
-  # tutti gli AIP del file di stato
-  python3 riepilogo_validazioni.py --state-file stato_ingest_39.json
+  Il METS di un singolo AIP già scaricato si può ancora analizzare con --mets.
 
-  # solo i DOI di alcuni lotti, con CSV
-  python3 riepilogo_validazioni.py --lotti 02 03 103 --out validazioni_tornata1.csv
+  Sola lettura: solo interrogazioni SELECT.
 
-  # un solo AIP, con l'elenco dei file non validi
+Uso (sulla macchina dell'ingest, nella cartella dello script)
+  python3 riepilogo_validazioni.py                         # tutti gli AIP del file di stato
+  python3 riepilogo_validazioni.py --lotti 02 03 103 --out validazioni.csv
   python3 riepilogo_validazioni.py --uuid <aip_uuid> --dettaglio
-
-  # un METS già scaricato
   python3 riepilogo_validazioni.py --mets METS.<uuid>.xml --dettaglio
 
-Configurazione (.env, come archivematica_ingest.py)
-  SS_URL, SS_USER, SS_API_KEY, SSL_VERIFY
-
-  Lo script parla solo con lo Storage Service indicato in SS_URL e ignora le
-  variabili di proxy (http_proxy, no_proxy): un no_proxy incompleto non può
-  far passare le richieste dal proxy d'ateneo.
+  sudo chiede la password dell'utente alla prima interrogazione.
 """
 
 import argparse
 import csv
 import glob
 import json
-import os
 import re
+import subprocess
 import sys
-import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote
-
-import requests
-import urllib3
 
 NS = {"mets": "http://www.loc.gov/METS/", "premis": "http://www.loc.gov/premis/v3"}
-TIMEOUT = 120
-PAUSA = 0.2
-ESTENSIONI = (".tar.gz", ".tar.bz2", ".7z", ".tar", ".zip")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+COLONNE = ["lotto", "doi", "aip_uuid", "pass", "fail", "altro", "non_validi_per_formato"]
 
-COLONNE = ["lotto", "doi", "aip_uuid", "aip_nome", "pass", "fail", "altro",
-           "fail_per_formato", "errore"]
+# formato dalla nota PREMIS: format="JPEG"; version="1.01"; result=...
+SQL_FORMATO = ("SUBSTRING_INDEX(SUBSTRING_INDEX(e.eventOutcomeDetailNote, 'format=\"', -1), '\"', 1)")
 
 
-def _load_dotenv(env_file: str = ".env") -> None:
-    if not os.path.isfile(env_file):
-        return
-    with open(env_file, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key, value = key.strip(), value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
-
+# ── File di stato e lotti ─────────────────────────────────────────────────────
 
 def doi_da_cartella(nome: str) -> str:
     """doi_10.13130_RD_UNIMI_ABC -> doi:10.13130/RD_UNIMI/ABC"""
@@ -88,7 +68,7 @@ def chiave(doi: str) -> str:
 
 
 def mappa_lotti() -> dict:
-    """DOI normalizzato -> numero di lotto (stringa, es. '03'), dalle liste in lotti/."""
+    """DOI normalizzato -> numero di lotto (es. '03'), dalle liste in lotti/."""
     out = {}
     for f in glob.glob("lotti/dois_lotto_*.txt"):
         n = Path(f).stem.replace("dois_lotto_", "")
@@ -98,16 +78,71 @@ def mappa_lotti() -> dict:
     return out
 
 
+# ── Database ──────────────────────────────────────────────────────────────────
+
+def query(sql: str) -> list:
+    """Esegue una SELECT con sudo mysql (output -B: righe separate da tab)."""
+    r = subprocess.run(["sudo", "mysql", "-B", "-N", "MCP", "-e", sql],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        sys.exit(f"Errore MySQL: {r.stderr.strip()}")
+    return [riga.split("\t") for riga in r.stdout.splitlines() if riga]
+
+
+def conteggi_db(uuids: list) -> dict:
+    lista = ",".join(f"'{u}'" for u in uuids)
+    sql = (
+        "SELECT f.sipUUID, "
+        "SUM(e.eventOutcome='pass'), SUM(e.eventOutcome='fail'), "
+        "SUM(e.eventOutcome NOT IN ('pass','fail')) "
+        "FROM Events e JOIN Files f ON f.fileUUID = e.fileUUID "
+        f"WHERE e.eventType='validation' AND f.sipUUID IN ({lista}) "
+        "GROUP BY f.sipUUID"
+    )
+    out = {}
+    for sip, p, fl, a in query(sql):
+        out[sip] = {"pass": int(p), "fail": int(fl), "altro": int(a), "per_formato": {}}
+    sql = (
+        f"SELECT f.sipUUID, {SQL_FORMATO}, COUNT(*) "
+        "FROM Events e JOIN Files f ON f.fileUUID = e.fileUUID "
+        f"WHERE e.eventType='validation' AND e.eventOutcome<>'pass' AND f.sipUUID IN ({lista}) "
+        "GROUP BY f.sipUUID, 2"
+    )
+    for sip, fmt, n in query(sql):
+        out.setdefault(sip, {"pass": 0, "fail": 0, "altro": 0, "per_formato": {}})
+        out[sip]["per_formato"][fmt or "?"] = int(n)
+    return out
+
+
+def dettagli_db(uuids: list) -> dict:
+    lista = ",".join(f"'{u}'" for u in uuids)
+    sql = (
+        "SELECT f.sipUUID, e.eventOutcome, "
+        "REPLACE(CONVERT(f.originalLocation USING utf8mb4), '%transferDirectory%', ''), "
+        "e.eventDetail, REPLACE(e.eventOutcomeDetailNote, '\\n', ' ') "
+        "FROM Events e JOIN Files f ON f.fileUUID = e.fileUUID "
+        f"WHERE e.eventType='validation' AND e.eventOutcome<>'pass' AND f.sipUUID IN ({lista}) "
+        "ORDER BY f.sipUUID, 3"
+    )
+    out = {}
+    for riga in query(sql):
+        riga += [""] * (5 - len(riga))
+        sip, esito, nome, programma, nota = riga[:5]
+        out.setdefault(sip, []).append(
+            {"esito": esito, "file": nome, "programma": programma, "nota": nota})
+    return out
+
+
+# ── METS locale ───────────────────────────────────────────────────────────────
+
 def testo(el, path: str) -> str:
     x = el.find(path, NS)
     return (x.text or "").strip() if x is not None else ""
 
 
-def analizza_mets(xml_bytes: bytes) -> dict:
-    """Conta gli esiti degli eventi di validazione e raccoglie i file non validi."""
+def analizza_mets(xml_bytes: bytes) -> tuple:
     root = ET.fromstring(xml_bytes)
-    esiti = {"pass": 0, "fail": 0, "altro": 0}
-    per_formato = {}
+    c = {"pass": 0, "fail": 0, "altro": 0, "per_formato": {}}
     dettagli = []
     for amd in root.findall(".//mets:amdSec", NS):
         nome = testo(amd, ".//premis:originalName").replace("%transferDirectory%", "")
@@ -115,64 +150,22 @@ def analizza_mets(xml_bytes: bytes) -> dict:
             if testo(ev, "premis:eventType") != "validation":
                 continue
             esito = testo(ev, ".//premis:eventOutcome").lower()
-            if esito not in ("pass", "fail"):
-                esito = "altro"
-            esiti[esito] += 1
+            chiave_esito = esito if esito in ("pass", "fail") else "altro"
+            c[chiave_esito] += 1
             if esito != "pass":
                 nota = testo(ev, ".//premis:eventOutcomeDetailNote").replace("\n", " ")
                 m = re.search(r'format="([^"]*)"', nota)
                 fmt = m.group(1) if m else "?"
-                per_formato[fmt] = per_formato.get(fmt, 0) + 1
-                dettagli.append({
-                    "esito": esito,
-                    "file": nome,
-                    "programma": testo(ev, "premis:eventDetailInformation/premis:eventDetail"),
-                    "nota": nota,
-                })
-    return {"esiti": esiti, "per_formato": per_formato, "dettagli": dettagli}
+                c["per_formato"][fmt] = c["per_formato"].get(fmt, 0) + 1
+                dettagli.append({"esito": esito, "file": nome, "nota": nota,
+                                 "programma": testo(ev, "premis:eventDetailInformation/premis:eventDetail")})
+    return c, dettagli
 
 
-class StorageService:
-    def __init__(self, url: str, user: str, key: str, verify: bool):
-        self.url = url.rstrip("/")
-        self.s = requests.Session()
-        self.s.trust_env = False          # niente proxy: lo SS è sulla rete interna
-        self.s.verify = verify
-        self.s.headers["Authorization"] = f"ApiKey {user}:{key}"
+# ── Uscita ────────────────────────────────────────────────────────────────────
 
-    def _get(self, path: str) -> requests.Response:
-        ultimo = None
-        for tentativo in range(3):
-            try:
-                r = self.s.get(f"{self.url}{path}", timeout=TIMEOUT)
-                if r.status_code < 500:
-                    return r
-                ultimo = f"HTTP {r.status_code}"
-            except requests.exceptions.RequestException as e:
-                ultimo = str(e)
-            time.sleep(5 * (tentativo + 1))
-        raise RuntimeError(ultimo)
-
-    def nome_aip(self, uuid: str) -> str:
-        """Nome del pacchetto (senza estensione) dal current_path del record."""
-        r = self._get(f"/api/v2/file/{uuid}/")
-        if r.status_code != 200:
-            raise RuntimeError(f"record AIP: HTTP {r.status_code}")
-        rec = r.json()
-        if rec.get("status") != "UPLOADED":
-            raise RuntimeError(f"stato AIP {rec.get('status')}")
-        base = rec.get("current_path", "").rstrip("/").split("/")[-1]
-        for ext in ESTENSIONI:
-            if base.endswith(ext):
-                return base[: -len(ext)]
-        return base
-
-    def mets(self, uuid: str, nome: str) -> bytes:
-        rel = quote(f"{nome}/data/METS.{uuid}.xml")
-        r = self._get(f"/api/v2/file/{uuid}/extract_file/?relative_path_to_file={rel}")
-        if r.status_code != 200:
-            raise RuntimeError(f"estrazione METS: HTTP {r.status_code}")
-        return r.content
+def fmt_formati(d: dict) -> str:
+    return ", ".join(f"{k}={v}" for k, v in sorted(d.items()))
 
 
 def stampa_dettagli(dettagli: list, prefisso: str = "    ") -> None:
@@ -183,96 +176,71 @@ def stampa_dettagli(dettagli: list, prefisso: str = "    ") -> None:
 
 
 def main():
-    _load_dotenv()
     ap = argparse.ArgumentParser(description="Riepilogo delle validazioni dei formati negli AIP")
     ap.add_argument("--state-file", default="stato_ingest_39.json")
     ap.add_argument("--lotti", nargs="*", help="limita ai DOI di questi lotti (es. 02 103)")
     ap.add_argument("--uuid", nargs="*", help="limita a questi AIP (UUID)")
-    ap.add_argument("--mets", help="analizza un METS locale invece di interrogare lo SS")
     ap.add_argument("--dettaglio", action="store_true", help="elenca i file con esito diverso da pass")
     ap.add_argument("--out", help="CSV di uscita (separatore ;)")
-    ap.add_argument("--mets-dir", help="salva qui una copia di ogni METS scaricato")
+    ap.add_argument("--mets", help="analizza un METS locale invece del database")
     args = ap.parse_args()
 
     if args.mets:
-        res = analizza_mets(Path(args.mets).read_bytes())
-        e = res["esiti"]
-        print(f"pass={e['pass']} fail={e['fail']} altro={e['altro']}  "
-              f"{', '.join(f'{k}={v}' for k, v in sorted(res['per_formato'].items()))}")
+        c, dettagli = analizza_mets(Path(args.mets).read_bytes())
+        print(f"pass={c['pass']} fail={c['fail']} altro={c['altro']}  {fmt_formati(c['per_formato'])}")
         if args.dettaglio:
-            stampa_dettagli(res["dettagli"], prefisso="")
+            stampa_dettagli(dettagli, prefisso="")
         return
-
-    ss_url, ss_user, ss_key = (os.environ.get(k, "") for k in ("SS_URL", "SS_USER", "SS_API_KEY"))
-    if not (ss_url and ss_user and ss_key):
-        sys.exit("Errore: servono SS_URL, SS_USER e SS_API_KEY (nel .env o nell'ambiente)")
-    verify = os.environ.get("SSL_VERIFY", "true").lower() not in ("false", "0", "no")
-    if not verify:
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    ss = StorageService(ss_url, ss_user, ss_key, verify)
 
     stato = json.load(open(args.state_file, encoding="utf-8"))
     lotti = mappa_lotti()
     voci = []
     for cartella, rec in sorted(stato.items()):
-        if rec.get("status") != "ingested" or not rec.get("aip_uuid"):
+        u = rec.get("aip_uuid") or ""
+        if rec.get("status") != "ingested" or not UUID_RE.match(u):
             continue
         doi = doi_da_cartella(cartella)
         lotto = lotti.get(chiave(doi), "")
         if args.lotti and lotto not in args.lotti:
             continue
-        if args.uuid and rec["aip_uuid"] not in args.uuid:
+        if args.uuid and u not in args.uuid:
             continue
-        voci.append((lotto, doi, rec["aip_uuid"]))
-
+        voci.append((lotto, doi, u))
     if not voci:
         sys.exit("Nessun AIP corrispondente nel file di stato.")
-    if args.mets_dir:
-        os.makedirs(args.mets_dir, exist_ok=True)
 
-    righe = []
+    uuids = [u for _, _, u in voci]
+    conteggi = conteggi_db(uuids)
+    dettagli = dettagli_db(uuids) if args.dettaglio else {}
+
     tot = {"pass": 0, "fail": 0, "altro": 0}
     tot_formato = {}
-    n_err = 0
-    print(f"AIP da esaminare: {len(voci)}  (Storage Service {ss.url})\n")
-    for i, (lotto, doi, uuid) in enumerate(voci, start=1):
-        riga = {"lotto": lotto, "doi": doi, "aip_uuid": uuid, "aip_nome": "",
-                "pass": "", "fail": "", "altro": "", "fail_per_formato": "", "errore": ""}
-        try:
-            nome = ss.nome_aip(uuid)
-            riga["aip_nome"] = nome
-            xml = ss.mets(uuid, nome)
-            if args.mets_dir:
-                Path(args.mets_dir, f"METS.{uuid}.xml").write_bytes(xml)
-            res = analizza_mets(xml)
-            e = res["esiti"]
-            riga["pass"], riga["fail"], riga["altro"] = e["pass"], e["fail"], e["altro"]
-            riga["fail_per_formato"] = ", ".join(f"{k}={v}" for k, v in sorted(res["per_formato"].items()))
-            for k in tot:
-                tot[k] += e[k]
-            for k, v in res["per_formato"].items():
-                tot_formato[k] = tot_formato.get(k, 0) + v
-            segno = "  " if e["fail"] == 0 and e["altro"] == 0 else "! "
-            print(f"[{i}/{len(voci)}] {segno}LOTTO_{lotto or '??'} {doi}  pass={e['pass']} fail={e['fail']} "
-                  f"altro={e['altro']}  {riga['fail_per_formato']}", flush=True)
-            if args.dettaglio and res["dettagli"]:
-                stampa_dettagli(res["dettagli"])
-        except Exception as ex:          # noqa: BLE001 — un AIP non deve fermare il riepilogo
-            n_err += 1
-            riga["errore"] = str(ex)[:300]
-            print(f"[{i}/{len(voci)}] ERRORE LOTTO_{lotto or '??'} {doi} {uuid}: {riga['errore']}", flush=True)
-        righe.append(riga)
-        time.sleep(PAUSA)
+    righe = []
+    voci.sort(key=lambda v: (v[0].zfill(3), v[1]))
+    print(f"AIP esaminati: {len(voci)}\n")
+    for lotto, doi, u in voci:
+        c = conteggi.get(u, {"pass": 0, "fail": 0, "altro": 0, "per_formato": {}})
+        for k in tot:
+            tot[k] += c[k]
+        for k, v in c["per_formato"].items():
+            tot_formato[k] = tot_formato.get(k, 0) + v
+        segno = "! " if c["fail"] or c["altro"] else "  "
+        print(f"{segno}LOTTO_{lotto or '??':<3} {doi:<32} pass={c['pass']:<6} fail={c['fail']:<4} "
+              f"altro={c['altro']:<3} {fmt_formati(c['per_formato'])}")
+        if u in dettagli:
+            stampa_dettagli(dettagli[u])
+        righe.append({"lotto": lotto, "doi": doi, "aip_uuid": u, "pass": c["pass"], "fail": c["fail"],
+                      "altro": c["altro"], "non_validi_per_formato": fmt_formati(c["per_formato"])})
 
+    senza = sum(1 for _, _, u in voci if u not in conteggi)
     print("\n== Riepilogo")
-    print(f"  AIP esaminati          {len(voci) - n_err}")
-    print(f"  AIP con errori lettura {n_err}")
-    print(f"  validazioni pass       {tot['pass']}")
-    print(f"  validazioni fail       {tot['fail']}")
-    print(f"  validazioni altro      {tot['altro']}")
+    print(f"  AIP esaminati            {len(voci)}")
+    print(f"  AIP senza validazioni    {senza}  (formati per cui Archivematica non ha un validatore)")
+    print(f"  validazioni pass         {tot['pass']}")
+    print(f"  validazioni fail         {tot['fail']}")
+    print(f"  validazioni altro        {tot['altro']}")
     if tot_formato:
-        print("  non valide per formato " + ", ".join(f"{k}={v}" for k, v in sorted(tot_formato.items())))
-
+        print(f"  non validi per formato   {fmt_formati(tot_formato)}")
     if args.out:
         with open(args.out, "w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=COLONNE, delimiter=";")
